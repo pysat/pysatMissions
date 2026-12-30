@@ -12,6 +12,64 @@ import numpy as np
 import warnings
 
 
+def _check_required_vars(inst, req_vars, hint=None):
+    """Check that required variables exist in a pysat Instrument.
+
+    Parameters
+    ----------
+    inst : pysat.Instrument
+        Instrument object to inspect.
+    req_vars : sequence of str
+        Variable names expected to exist in `inst`.
+    hint : str or NoneType
+        Optional hint appended to the error message if variables are missing.
+        (default=None)
+
+    Raises
+    ------
+    KeyError
+        If any variable in `req_vars` is missing from `inst.variables`.
+
+    """
+
+    missing = [var for var in req_vars if var not in inst.variables]
+    if missing:
+        msg = 'Missing required instrument variable(s): {:s}.'.format(
+            ', '.join(missing))
+        if hint is not None:
+            msg = ' '.join((msg, hint))
+        raise KeyError(msg)
+
+    return
+
+
+def _validate_meta(meta):
+    """Validate optional metadata sequence for three projected components.
+
+    Parameters
+    ----------
+    meta : sequence of dict or NoneType
+        Optional sequence of three metadata dictionaries.
+
+    Raises
+    ------
+    ValueError
+        If `meta` is not None and is not a sequence of three dicts.
+
+    """
+
+    if meta is not None:
+        if (isinstance(meta, (str, bytes, dict))
+                or not hasattr(meta, '__len__')
+                or len(meta) != 3
+                or not all(isinstance(item, dict) for item in meta)):
+            raise ValueError(' '.join((
+                '`meta` must be a sequence of three metadata',
+                'dictionaries.')))
+
+    return
+
+
 def add_ram_pointing_sc_attitude_vectors(inst):
     """Add attitude vectors for spacecraft assuming ram pointing.
 
@@ -23,6 +81,14 @@ def add_ram_pointing_sc_attitude_vectors(inst):
     ----------
     inst : pysat.Instrument
         Instrument object
+
+    Raises
+    ------
+    KeyError
+        If required ECEF position or velocity variables are missing from `inst`.
+    RuntimeError
+        If generated unit vectors are not finite or not sufficiently orthogonal
+        at points with non-NaN inputs.
 
     Notes
     -----
@@ -41,9 +107,16 @@ def add_ram_pointing_sc_attitude_vectors(inst):
 
     """
 
+    pos_vars = ['position_ecef_x', 'position_ecef_y', 'position_ecef_z']
+    vel_vars = ['velocity_ecef_x', 'velocity_ecef_y', 'velocity_ecef_z']
+    _check_required_vars(inst, pos_vars + vel_vars)
+
+    valid_inputs = ~(np.any(np.isnan(np.asarray(inst[vel_vars])), axis=1)
+                     | np.any(np.isnan(np.asarray(inst[pos_vars])), axis=1))
+
     # Ram pointing is along velocity vector
     inst[['sc_xhat_ecef_x', 'sc_xhat_ecef_y', 'sc_xhat_ecef_z']] = normalize(
-        inst[['velocity_ecef_x', 'velocity_ecef_y', 'velocity_ecef_z']])
+        inst[vel_vars])
 
     # Begin with z along Nadir (towards Earth)
     # if orbit isn't perfectly circular, then the s/c z vector won't
@@ -51,7 +124,7 @@ def add_ram_pointing_sc_attitude_vectors(inst):
     # to the true z (in the orbital plane) that we can use it to get y,
     # and use x and y to get the real z
     inst[['sc_zhat_ecef_x', 'sc_zhat_ecef_y', 'sc_zhat_ecef_z']] = normalize(
-        -inst[['position_ecef_x', 'position_ecef_y', 'position_ecef_z']])
+        -inst[pos_vars])
 
     # get y vector assuming right hand rule
     # Z x X = Y
@@ -86,11 +159,12 @@ def add_ram_pointing_sc_attitude_vectors(inst):
     mag = np.linalg.norm(
         inst[['sc_zhat_ecef_x', 'sc_zhat_ecef_y', 'sc_zhat_ecef_z']],
         axis=1)
-    idx, = np.where(np.abs(mag - 1) > 1e-9)
+    bad = (np.abs(mag - 1) > 1e-9) | (valid_inputs & ~np.isfinite(mag))
+    idx, = np.where(bad)
     if len(idx) > 0:
-        raise RuntimeError(' '.join(('Unit vector generation failure for ,'
+        raise RuntimeError(' '.join(('Unit vector generation failure for',
                                      '{:} points. Not'.format(len(idx)),
-                                     'sufficently orthogonal.')))
+                                     'sufficiently orthogonal.')))
 
     return
 
@@ -108,9 +182,16 @@ def calculate_ecef_velocity(inst):
     inst : pysat.Instrument
         Instrument object
 
+    Raises
+    ------
+    KeyError
+        If required ECEF position variables are missing from `inst`.
+    ValueError
+        If `inst` contains fewer than 3 data points.
+
     Notes
     -----
-    Presumes that the spacecraft velocity in ECEF is in the input instrument
+    Presumes that the spacecraft position in ECEF is in the input instrument
     object as position_ecef_(x,y,z). Uses a symmetric difference to calculate
     the velocity thus endpoints will be set to NaN. Routine should be run using
     pysat data padding feature to create valid end points.
@@ -124,6 +205,14 @@ def calculate_ecef_velocity(inst):
                             "will be removed in pysatMissions 0.5.0+.",
                             "Use `geospacepy` or `skyfield` instead.")),
                   DeprecationWarning, stacklevel=2)
+
+    pos_vars = ['position_ecef_x', 'position_ecef_y', 'position_ecef_z']
+    _check_required_vars(inst, pos_vars)
+
+    if len(inst.index) < 3:
+        raise ValueError(' '.join((
+            'At least 3 data points are required to calculate ECEF',
+            'velocity.')))
 
     def get_vel_from_pos(x):
         vel = (x.values[2:] - x.values[0:-2]) / 2.
@@ -157,6 +246,9 @@ def project_ecef_vector_onto_sc(inst, x_label, y_label, z_label,
 
     Parameters
     ----------
+    inst : pysat.Instrument
+        Instrument object containing spacecraft attitude unit vectors and
+        input ECEF vector components.
     x_label : string
         Label used to get ECEF-X component of vector to be projected
     y_label : string
@@ -172,9 +264,23 @@ def project_ecef_vector_onto_sc(inst, x_label, y_label, z_label,
     meta : array_like of dicts (None)
         Dicts contain metadata to be assigned.
 
+    Raises
+    ------
+    KeyError
+        If required spacecraft attitude vectors or input vector components
+        are missing from `inst`.
+    ValueError
+        If `meta` is not None and is not a sequence of three metadata dicts.
+
     """
 
-    # TODO(#65): add checks for existence of ECEF variables in the Instrument
+    sc_vars = ['sc_{:s}hat_ecef_{:s}'.format(v, u)
+               for v in ['x', 'y', 'z'] for u in ['x', 'y', 'z']]
+    _check_required_vars(
+        inst, sc_vars,
+        hint='Run `add_ram_pointing_sc_attitude_vectors` first.')
+    _check_required_vars(inst, [x_label, y_label, z_label])
+    _validate_meta(meta)
 
     xx = inst['sc_xhat_ecef_x']
     xy = inst['sc_xhat_ecef_y']

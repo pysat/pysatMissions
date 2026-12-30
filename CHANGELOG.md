@@ -3,6 +3,8 @@ All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [0.3.6] - 2024-XX-XX
+* Enhancements
+  * Add input variable and parameter validation to `methods.spacecraft` routines
 * Maintenance
   * Update meta headers to include orbital info used in propagation
   * Update controlled information statement for accuracy and clarity
